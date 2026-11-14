@@ -1,0 +1,24 @@
+CITY BUILDER: CREDITS
+
+Game design and code: made with Claude (Anthropic) and the game's author.
+
+3D models
+  - Kenney (www.kenney.nl), CC0 / public domain:
+      City Kit (Industrial), City Kit (Commercial), City Kit (Suburban), City Kit (Roads), Car Kit, Blocky Characters
+  - Quaternius (www.quaternius.com), CC0 / public domain:
+      Ultimate Buildings Pack, Downtown City MegaKit (stone, slate and trim textures used by the hand-built buildings)
+  - Pandazole Ultimate Pack, Unity Asset Store
+  - Low Poly City (free pack), Unity Asset Store
+  - Mobile Optimize - Free Low Poly Cars, Awbmecreations, Unity Asset Store
+
+Music
+  Music by Kevin MacLeod (incompetech.com)
+  Licensed under Creative Commons: By Attribution 4.0 License
+  http://creativecommons.org/licenses/by/4.0/
+  Tracks: "Local Forecast - Elevator", "Wallpaper", "Windswept", "Carefree"
+
+Made with Unity 6.
+
+Everything else (terrain, roads, simulation, interface, weather, effects and ambient sound) is made in code.
+
+Please check the licence of each Asset Store pack before you sell the game or redistribute it commercially.

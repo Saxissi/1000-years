@@ -627,10 +627,41 @@ public class RoadTool : MonoBehaviour
         for (int i = 2; i < pts.Count - 2; i++)
         {
             inner++;
-            if (GameState.DistToRoad(pts[i]) < 1.5f) onRoad++;
+            if (AlongRoad(pts[i], 1.5f)) onRoad++;
         }
         if (inner >= 3 && onRoad * 10 >= inner * 6) return "There is already a road here";
         return null;
+    }
+
+    int gapSeen = -1;
+    float halfGap;
+
+    /// <summary>Is the centre-line of a road (or bridge) within r of p? Measured to the curve itself: a long road's
+    /// samples can lie several metres apart, so the nearest sample alone would miss a road drawn along it.</summary>
+    bool AlongRoad(Vector3 p, float r)
+    {
+        float near = GameState.DistToRoad(p);
+        if (near < r) return true;                      // a sample lies on its road's centre-line
+        if (gapSeen != GameState.roadVersion)
+        {
+            // half the widest gap between two samples of a road: no centre-line is nearer than the nearest sample less that
+            gapSeen = GameState.roadVersion; halfGap = 0f;
+            foreach (var path in GameState.roadPaths)
+                for (int i = 1; i < path.Length; i++)
+                {
+                    float dx = path[i].x - path[i - 1].x, dz = path[i].z - path[i - 1].z;
+                    halfGap = Mathf.Max(halfGap, dx * dx + dz * dz);
+                }
+            halfGap = Mathf.Sqrt(halfGap) * 0.5f;
+        }
+        if (near >= r + halfGap) return false;
+        foreach (var s in segments)
+        {
+            if (s.gone || p.x < s.x0 - r || p.x > s.x1 + r || p.z < s.z0 - r || p.z > s.z1 + r) continue;
+            RoadGeometry.Closest(s.a, s.c, s.b, p, out float d);
+            if (d < r) return true;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------------------------------------ junctions
@@ -756,7 +787,7 @@ public class RoadTool : MonoBehaviour
         var s = segments[best];
         segments.RemoveAt(best);
         money += s.cost * 0.5f;
-        totalMeters -= s.cost / (s.bridge != null ? Bridges.CostPerMeter : CostPerMeter);
+        TakeMeters(s);
         Fx.AddDust((s.a + s.b) * 0.5f + Vector3.up * Terra.RoadHeight((s.a.x + s.b.x) * 0.5f, (s.a.z + s.b.z) * 0.5f), 4f, 1.2f);
         Scrap(s);
         Heal();                 // a road this one met part-way along is one road again
@@ -764,6 +795,16 @@ public class RoadTool : MonoBehaviour
         Cancel();
         Say((s.bridge != null ? "Bridge" : "Road") + " removed (half the cost refunded)");
         return true;
+    }
+
+    /// <summary>
+    /// The metres of road on the books, less a road taken away. Never below zero: pieces of a road are priced from
+    /// their share of it, and measured afresh when a save is loaded, so after a load they can add up to a little
+    /// more than was booked; and a save holding a negative figure would not load.
+    /// </summary>
+    void TakeMeters(Segment s)
+    {
+        totalMeters = Mathf.Max(0f, totalMeters - s.cost / (s.bridge != null ? Bridges.CostPerMeter : CostPerMeter));
     }
 
     /// <summary>Takes back the last road drawn, with a full refund: all of it, if junctions have cut it into pieces,
@@ -780,7 +821,7 @@ public class RoadTool : MonoBehaviour
             if (!same) break;
             segments.RemoveAt(i);
             money += s.cost;
-            totalMeters -= s.cost / (s.bridge != null ? Bridges.CostPerMeter : CostPerMeter);
+            TakeMeters(s);
             Chronicle.Remove(s.story);
             Scrap(s);
         }

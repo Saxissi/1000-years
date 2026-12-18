@@ -314,6 +314,9 @@ public static class RoadGeometry
             {
                 Road o = all[i];
                 if (ReferenceEquals(o, s) || o.gone || (s.isFixed && o.isFixed)) continue;
+                // two pieces of one road: a road never makes a junction with itself (a curve drawn doubling back
+                // over itself would otherwise be cut where it passes its own start, and leave a loop behind)
+                if (s.origin != 0 && s.origin == o.origin) continue;
                 if (s.x1 < o.x0 || o.x1 < s.x0 || s.z1 < o.z0 || o.z1 < s.z0) continue;
                 FindCuts(s.a, s.c, s.b, s.isFixed, o.a, o.c, o.b, o.isFixed, cutsA, cutsB);
                 if (cutsA.Count == 0 && cutsB.Count == 0) continue;

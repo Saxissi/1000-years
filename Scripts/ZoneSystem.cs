@@ -1268,6 +1268,8 @@ public class ZoneSystem : MonoBehaviour
         {
             var c = keys[Random.Range(0, keys.Count)];
             var p = plots[c];
+            // an empty lot behind another empty lot of its kind gives it its turn: a street fills from the road back
+            if (p.level == 0 && p.zone != Tool.Farm) { c = FrontLot(c, p); p = plots[c]; }
             float dem = DemandFor(p.zone);
             Vector3 cc = CellCenter(c);
             bool powered = Has(Utilities.U.Power, c, p), watered = Has(Utilities.U.Water, c, p);
@@ -1392,6 +1394,28 @@ public class ZoneSystem : MonoBehaviour
         GameState.population = pop;
         GameState.jobs = jobs;
         GameState.day++;
+    }
+
+    /// <summary>
+    /// The lot to build on before this empty one: the empty lot of the same zone standing between it and the road, if
+    /// there is one (and the one in front of that), else the lot itself. So a street's frontage is built first and
+    /// the rows behind follow, as in Cities: Skylines, instead of a back lot going up alone behind a gap.
+    /// </summary>
+    Vector2Int FrontLot(Vector2Int c, Plot p)
+    {
+        for (int step = 0; step < 3; step++)
+        {
+            Vector3 centre = CellCenter(c);
+            Vector3 d = GameState.NearestRoadPoint(centre) - centre; d.y = 0f;
+            float dist = d.magnitude;
+            if (dist < MinRoadDist + Cell * 0.75f) return c;            // on the street itself
+            Vector2Int front = ToCell(centre + d / dist * Cell);
+            if (front == c || !plots.TryGetValue(front, out Plot q) || q.zone != p.zone || q.level != 0) return c;
+            // a front lot that cannot be built on yet (no power or water) does not hold up the lots behind it
+            if (!Has(Utilities.U.Power, front, q) || !Has(Utilities.U.Water, front, q)) return c;
+            c = front;
+        }
+        return c;
     }
 
     /// <summary>Level 2 needs police or fire cover, level 3 also needs a clinic and a school.</summary>

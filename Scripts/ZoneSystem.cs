@@ -1179,24 +1179,30 @@ public class ZoneSystem : MonoBehaviour
 
     public void ImportZones(SaveSystem.ZoneSave[] zs)
     {
+        // 'loading' is on only while the save is put back (it used to stay on for good after a load, so buildings
+        // pulled down later were missing from the site ledger and new ones went up without rising from the ground)
         loading = true;
-        lastWeatherYear = -1;
-        foreach (var c in new List<Vector2Int>(keys)) Remove(c);
-        if (zs == null) return;
-        foreach (var z in zs)
+        try
         {
-            var c = new Vector2Int(z.x, z.y);
-            Add(c, (Tool)z.zone);
-            var p = plots[c];
-            if (z.level <= 0) continue;
-            p.seed = z.seed; p.level = z.level; p.style = z.style;
-            p.ox = Mathf.Clamp(z.ox, -MoveRange, MoveRange); p.oz = Mathf.Clamp(z.oz, -MoveRange, MoveRange); p.rot = z.rot;
-            if (z.record != null) z.record.Migrate();
-            p.record = z.record != null && z.record.Valid ? z.record : null;
-            if (p.record != null) p.style = p.record.era + 1;
-            SkinPad(p.pad, p.zone, true);
-            ShapeBuilding(c, p);
+            lastWeatherYear = -1;
+            foreach (var c in new List<Vector2Int>(keys)) Remove(c);
+            if (zs == null) return;
+            foreach (var z in zs)
+            {
+                var c = new Vector2Int(z.x, z.y);
+                Add(c, (Tool)z.zone);
+                var p = plots[c];
+                if (z.level <= 0) continue;
+                p.seed = z.seed; p.level = z.level; p.style = z.style;
+                p.ox = Mathf.Clamp(z.ox, -MoveRange, MoveRange); p.oz = Mathf.Clamp(z.oz, -MoveRange, MoveRange); p.rot = z.rot;
+                if (z.record != null) z.record.Migrate();
+                p.record = z.record != null && z.record.Valid ? z.record : null;
+                if (p.record != null) p.style = p.record.era + 1;
+                SkinPad(p.pad, p.zone, true);
+                ShapeBuilding(c, p);
+            }
         }
+        finally { loading = false; }
     }
 
     readonly HashSet<Vector2Int> industrial = new HashSet<Vector2Int>();

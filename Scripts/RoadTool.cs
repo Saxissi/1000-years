@@ -622,14 +622,26 @@ public class RoadTool : MonoBehaviour
     {
         if (ZoneSystem.Instance != null && ZoneSystem.Instance.BuildingInWay(pts)) return "A building is in the way: bulldoze it first";
         if (ServiceSystem.InWay(pts)) return "A public building is in the way";
-        // most of it lying on a road already there: a second road on top of the first
-        int inner = 0, onRoad = 0;
-        for (int i = 2; i < pts.Count - 2; i++)
+        // a curve turning back on itself (more than 150 degrees between how it leaves and how it arrives) would lie
+        // on top of itself
+        if (pts.Count >= 3)
         {
-            inner++;
-            if (AlongRoad(pts[i], 1.5f)) onRoad++;
+            Vector3 d0 = pts[1] - pts[0], d1 = pts[pts.Count - 1] - pts[pts.Count - 2];
+            d0.y = 0f; d1.y = 0f;
+            if (d0.sqrMagnitude > 1e-6f && d1.sqrMagnitude > 1e-6f && Vector3.Dot(d0.normalized, d1.normalized) < -0.866f) return "The curve is too sharp";
         }
-        if (inner >= 3 && onRoad * 10 >= inner * 6) return "There is already a road here";
+        // most of it, or a long stretch of it, lying on a road already there: a second road on top of the first
+        int inner = 0, onRoad = 0;
+        float run = -1f, longest = 0f;
+        for (int i = 0; i < pts.Count; i++)
+        {
+            bool along = AlongRoad(pts[i], 1.5f);
+            if (i >= 2 && i < pts.Count - 2) { inner++; if (along) onRoad++; }      // the ends may stand on a road
+            if (!along) { run = -1f; continue; }
+            run = run < 0f ? 0f : run + Vector3.Distance(pts[i - 1], pts[i]);   // the length of this stretch so far
+            longest = Mathf.Max(longest, run);
+        }
+        if (inner >= 3 && (onRoad * 10 >= inner * 6 || longest > 16f)) return "There is already a road here";
         return null;
     }
 
@@ -1007,7 +1019,7 @@ public class RoadTool : MonoBehaviour
             ShowPreview(Bridges.PreviewMesh(Bridges.Make(start, cursor)), bridgeOk ? PreviewOk : PreviewBad);
             return;
         }
-        if (state == 0 || !cursorValid || Vector3.Distance(start, cursor) < 0.5f)
+        if (state == 0 || !cursorValid || (state == 1 && Vector3.Distance(start, cursor) < 0.5f))
         {
             RoadStatus = "";
             // before the first click: a marker where the road would start (blue when it joins a road there)

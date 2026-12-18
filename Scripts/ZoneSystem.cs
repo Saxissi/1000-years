@@ -289,7 +289,7 @@ public class ZoneSystem : MonoBehaviour
         gridGo.SetActive(true);
 
         // rebuild only when roads, services or the kind of zone change
-        int key = GameState.roadPts.Count * 31 + GameState.services.Count * 7 + (GameState.tool == Tool.Farm ? 1 : 0);
+        int key = unchecked(GameState.roadVersion * 7919 + GameState.roadPts.Count * 31 + GameState.services.Count * 7 + (GameState.tool == Tool.Farm ? 1 : 0));
         if (key == gridKey) return;
         gridKey = key;
 
@@ -380,19 +380,114 @@ public class ZoneSystem : MonoBehaviour
         if (best == null || bd > 30f * 30f) { GameState.Toast("Shift+click close to a road to zone the whole street"); return; }
         var seen = new HashSet<Vector2Int>();
         int added = 0;
-        for (int i = 0; i < best.Length; i++)
-        {
-            Vector3 dir = best[Mathf.Min(i + 1, best.Length - 1)] - best[Mathf.Max(i - 1, 0)]; dir.y = 0f;
-            if (dir.sqrMagnitude < 0.01f) continue;
-            dir.Normalize();
-            Vector3 right = new Vector3(dir.z, 0f, -dir.x);
-            foreach (float off in new[] { -14f, -20f, 14f, 20f })
+        // a street is cut into a road per block where side streets join it: zone them all, as far as it runs straight on
+        foreach (var street in WholeStreet(best))
+            for (int i = 0; i < street.Length; i++)
             {
-                var c = ToCell(best[i] + right * off);
-                if (seen.Add(c) && TryZoneCell(c, GameState.tool)) added++;
+                Vector3 dir = street[Mathf.Min(i + 1, street.Length - 1)] - street[Mathf.Max(i - 1, 0)]; dir.y = 0f;
+                if (dir.sqrMagnitude < 0.01f) continue;
+                dir.Normalize();
+                Vector3 right = new Vector3(dir.z, 0f, -dir.x);
+                foreach (float off in new[] { -14f, -20f, 14f, 20f })
+                {
+                    var c = ToCell(street[i] + right * off);
+                    if (seen.Add(c) && TryZoneCell(c, GameState.tool)) added++;
+                }
+            }
+        GameState.Toast(added > 0 ? "Zoned " + added + " cells along the street (U to undo)" : "Nothing new to zone there");
+    }
+
+    /// <summary>
+    /// A road and the roads that carry straight on from its two ends (the next blocks of the same street), up to a
+    /// bridge or a bend of more than about twenty degrees.
+    /// </summary>
+    static List<Vector3[]> WholeStreet(Vector3[] first)
+    {
+        var street = new List<Vector3[]> { first };
+        if (first.Length < 2) return street;
+        for (int side = 0; side < 2; side++)
+        {
+            // walking away from 'first' through its start (side 0) or its end (side 1)
+            Vector3 at = side == 0 ? first[0] : first[first.Length - 1];
+            Vector3 going = side == 0 ? first[0] - first[1] : first[first.Length - 1] - first[first.Length - 2];
+            for (int step = 0; step < 60; step++)
+            {
+                going.y = 0f;
+                if (going.sqrMagnitude < 1e-6f) break;
+                going.Normalize();
+                Vector3[] next = null; bool fromStart = true; float bestDot = 0.94f;
+                foreach (var p in GameState.roadPaths)
+                {
+                    if (p == null || p.Length < 2 || street.Contains(p)) continue;
+                    for (int end = 0; end < 2; end++)
+                    {
+                        Vector3 e = end == 0 ? p[0] : p[p.Length - 1];
+                        if ((e.x - at.x) * (e.x - at.x) + (e.z - at.z) * (e.z - at.z) > 0.36f) continue;
+                        Vector3 d = end == 0 ? p[1] - p[0] : p[p.Length - 2] - p[p.Length - 1]; d.y = 0f;
+                        if (d.sqrMagnitude < 1e-6f) continue;
+                        float dot = Vector3.Dot(d.normalized, going);
+                        if (dot > bestDot) { bestDot = dot; next = p; fromStart = end == 0; }
+                    }
+                }
+                if (next == null) break;
+                Vector3 mid = next[next.Length / 2];
+                if (Bridges.Count > 0 && Bridges.On(mid)) break;            // the street stops at the river
+                street.Add(next);
+                at = fromStart ? next[next.Length - 1] : next[0];
+                going = fromStart ? next[next.Length - 1] - next[next.Length - 2] : next[0] - next[1];
             }
         }
-        GameState.Toast(added > 0 ? "Zoned " + added + " cells along the street (U to undo)" : "Nothing new to zone there");
+        return street;
+    }
+
+    // ---------- roads and the plots in their way ----------
+    readonly List<Vector2Int> underRoad = new List<Vector2Int>();
+
+    /// <summary>The zoned squares a road along these samples would lie on: those whose centre is closer to it than a
+    /// square may be zoned (a square two away from a sample's own is always further than that).</summary>
+    void PlotsUnder(List<Vector3> pts)
+    {
+        underRoad.Clear();
+        float rr = MinRoadDist * MinRoadDist;
+        for (int i = 0; i < pts.Count; i++)
+        {
+            Vector2Int at = ToCell(pts[i]);
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    var c = new Vector2Int(at.x + dx, at.y + dz);
+                    if (!plots.ContainsKey(c)) continue;
+                    float x = (c.x + 0.5f) * Cell - pts[i].x, z = (c.y + 0.5f) * Cell - pts[i].z;
+                    if (x * x + z * z < rr && !underRoad.Contains(c)) underRoad.Add(c);
+                }
+        }
+    }
+
+    /// <summary>Would a road along these samples run over a building? (Fields and empty lots are not buildings: the
+    /// road simply takes them, see ClearForRoad.)</summary>
+    public bool BuildingInWay(List<Vector3> pts)
+    {
+        if (plots.Count == 0) return false;
+        PlotsUnder(pts);
+        foreach (var c in underRoad)
+            if (plots.TryGetValue(c, out Plot p) && p.level > 0 && p.zone != Tool.Farm) return true;
+        return false;
+    }
+
+    /// <summary>A road has been laid along these samples: the empty lots and fields it lies on go back to open
+    /// ground. Returns how many.</summary>
+    public int ClearForRoad(List<Vector3> pts)
+    {
+        if (plots.Count == 0) return 0;
+        PlotsUnder(pts);
+        int n = 0;
+        foreach (var c in underRoad)
+        {
+            if (!plots.TryGetValue(c, out Plot p) || (p.level > 0 && p.zone != Tool.Farm)) continue;
+            Remove(c, "cleared to make way for a new road");
+            n++;
+        }
+        return n;
     }
 
     void Add(Vector2Int c, Tool zone)

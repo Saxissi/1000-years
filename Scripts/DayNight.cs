@@ -16,6 +16,9 @@ public class DayNight : MonoBehaviour
     readonly List<GameObject> furniture = new List<GameObject>();
     readonly List<Vector3[]> lampPath = new List<Vector3[]>(), furniturePath = new List<Vector3[]>();
     Vector3[] placingPath; int hiddenSeen = -1;
+    readonly HashSet<Vector3[]> live = new HashSet<Vector3[]>();     // the roads there are now
+    int roadsSeen = -1;
+    const float MouthClear = 3.9f;      // no lamp this close to a road's end: a side street's carriageway may open there
     Material ironMat, concreteMat;
     int lampStyle = -1;
 
@@ -129,30 +132,92 @@ public class DayNight : MonoBehaviour
         if (style == 0) return;                                   // medieval streets were dark
         var paths = GameState.roadPaths;
         float spacing = style == 1 ? 60f : 36f;                   // oil lamps were few and far between
-        // forget lamps for roads that were removed
-        lit.RemoveWhere(p => !paths.Contains(p));
+        // roads that have gone (bulldozed, undone, or cut in two where another road joined them) take their lamps
+        // and benches with them; they used to be left standing, and a road laid again got a second set
+        if (roadsSeen != GameState.roadVersion)
+        {
+            roadsSeen = GameState.roadVersion;
+            live.Clear();
+            foreach (var p in paths) live.Add(p);
+            lit.RemoveWhere(p => !live.Contains(p));
+            int w = 0;
+            for (int i = 0; i < lamps.Count; i++)
+            {
+                var path = i < lampPath.Count ? lampPath[i] : null;
+                if (path != null && live.Contains(path)) { lamps[w] = lamps[i]; lampPath[w] = path; w++; }
+                else if (lamps[i] != null) Destroy(lamps[i].gameObject);
+            }
+            lamps.RemoveRange(w, lamps.Count - w);
+            if (lampPath.Count > w) lampPath.RemoveRange(w, lampPath.Count - w);
+            w = 0;
+            for (int i = 0; i < furniture.Count; i++)
+            {
+                var path = i < furniturePath.Count ? furniturePath[i] : null;
+                if (path != null && live.Contains(path)) { furniture[w] = furniture[i]; furniturePath[w] = path; w++; }
+                else if (furniture[i] != null) Destroy(furniture[i]);
+            }
+            furniture.RemoveRange(w, furniture.Count - w);
+            if (furniturePath.Count > w) furniturePath.RemoveRange(w, furniturePath.Count - w);
+        }
         for (int i = 0; i < paths.Count; i++)
         {
             var p = paths[i];
             if (lit.Contains(p) || p.Length < 3) continue;
             lit.Add(p);
             placingPath = p;
-            float acc = 0f; bool left = false;
+            bool hidden = RoadTool.HiddenPaths.Contains(p);
+            float total = 0f;
+            for (int k = 1; k < p.Length; k++) total += Vector3.Distance(p[k - 1], p[k]);
+            Vector3 along = p[p.Length - 1] - p[0]; along.y = 0f;
+            float chord = along.magnitude;
+            if (chord > 1f && total <= chord * 1.00002f + 0.001f)
+            {
+                // a straight road: its lamps stand where it crosses lines one spacing apart across the map, so a
+                // street keeps one rhythm however many blocks side streets cut it into, whichever way each was drawn
+                along /= chord;
+                bool reversed = along.x < -1e-4f || (Mathf.Abs(along.x) <= 1e-4f && along.z < 0f);
+                if (reversed) along = -along;
+                Vector3 from = reversed ? p[p.Length - 1] : p[0];
+                Vector3 right = new Vector3(along.z, 0f, -along.x);
+                float s0 = Vector3.Dot(from, along);
+                for (int n = Mathf.CeilToInt(s0 / spacing); n * spacing - s0 <= chord; n++)
+                {
+                    float run = n * spacing - s0;                 // metres along the road from 'from'
+                    if (run < MouthClear || chord - run < MouthClear) continue;
+                    Vector3 side = (n & 1) == 0 ? right : -right;
+                    Vector3 pos = LampBeside(from + along * run, side, style, hidden);
+                    if (style >= 3 && ((n % 3) + 3) % 3 == 0 && chord - run - 7f > MouthClear) MakeFurniture(pos + along * 7f, -side, (n & 1) == 0);
+                }
+                continue;
+            }
+            // a curved road is paced out along its own length, the first lamp half a spacing in
+            float acc = spacing * 0.5f, gone = 0f; bool left = false;
             for (int k = 1; k < p.Length; k++)
             {
-                acc += Vector3.Distance(p[k - 1], p[k]);
+                float step = Vector3.Distance(p[k - 1], p[k]);
+                acc += step; gone += step;
                 if (acc < spacing) continue;
                 acc = 0f;
+                if (gone < MouthClear || total - gone < MouthClear) continue;
                 Vector3 d = p[k] - p[k - 1]; d.y = 0f; d.Normalize();
                 Vector3 right = new Vector3(d.z, 0f, -d.x);
                 left = !left;
-                Vector3 pos = p[k] + right * (left ? -1f : 1f) * 6.2f;
-                pos.y = Terra.RoadHeight(p[k].x, p[k].z) + 0.5f;
-                MakeLamp(pos, (left ? right : -right), style);
-                if (RoadTool.HiddenPaths.Contains(p) && lamps.Count > 0) lamps[lamps.Count - 1].gameObject.SetActive(false);
-                if (k % 3 == 0 && style >= 3) MakeFurniture(pos + d * 7f, (left ? right : -right), k % 2 == 0);
+                Vector3 pos = LampBeside(p[k], left ? -right : right, style, hidden);
+                if (k % 3 == 0 && style >= 3 && total - gone - 7f > MouthClear) MakeFurniture(pos + d * 7f, (left ? right : -right), k % 2 == 0);
             }
         }
+    }
+
+    /// <summary>Stands a lamp at the pavement's edge beside a point of a road's centre-line, on the side given
+    /// (length one). Returns where it stands.</summary>
+    Vector3 LampBeside(Vector3 at, Vector3 side, int style, bool hidden)
+    {
+        Vector3 pos = at + side * 6.2f;
+        pos.y = Terra.RoadHeight(at.x, at.z) + 0.5f;
+        int before = lamps.Count;
+        MakeLamp(pos, -side, style);
+        if (hidden && lamps.Count > before) lamps[lamps.Count - 1].gameObject.SetActive(false);
+        return pos;
     }
 
     /// <summary>A bench or a bin on the pavement, facing the road.</summary>

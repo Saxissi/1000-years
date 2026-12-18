@@ -631,7 +631,7 @@ public class GameUI : MonoBehaviour
         Tool t = GameState.tool;
         if (t == Tool.None) return;
         string title = ToolLabel(t), body = ToolHelp(t);
-        string problem = GameState.IsService(t) ? ServiceSystem.PlaceStatus : t == Tool.Bridge ? RoadTool.BridgeStatus : "";
+        string problem = GameState.IsService(t) ? ServiceSystem.PlaceStatus : t == Tool.Bridge ? RoadTool.BridgeStatus : t == Tool.Road ? RoadTool.RoadStatus : "";
         var r = new Rect(vw - 340, bar.y - 62 - 8 - 104, 330, 98);
         GUI.Box(r, "", panel); blockers.Add(r);
         GUI.color = ToolColour(t);
@@ -649,7 +649,7 @@ public class GameUI : MonoBehaviour
             return Money.Format(ServiceSystem.Get(t).cost) + ". Supplies " + Utilities.Names[(int)u] + " to everything on roads connected to it (" + Fmt((int)cap) + " homes' worth). Green roads are connected.";
         switch (t)
         {
-            case Tool.Road: return "Click to start, click to bend, click to end. " + Money.Format(2f) + " a metre. Roads also carry power, water, sewage and rubbish.";
+            case Tool.Road: return "Click to start, click to end; end on another road to join it. " + Money.Format(2f) + " a metre. Roads also carry power, water, sewage and rubbish.";
             case Tool.Residential: return "Homes. Paint beside a road (" + Money.Format(4f) + " a square); Shift+click zones a whole street. " + DemandWord(GameState.demandR);
             case Tool.Commercial: return "Shops, pubs, cafés and offices. Each kind sells goods from industry. " + DemandWord(GameState.demandC);
             case Tool.Industrial: return "Factories make what the shops lack. Keep them away from homes: smoke. " + DemandWord(GameState.demandI);

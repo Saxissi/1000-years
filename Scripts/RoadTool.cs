@@ -7,6 +7,10 @@ using UnityEngine.InputSystem;
 /// Straight mode: click start, click end (roads chain until Esc).
 /// Curve mode (press C): click start, click the bend point, click end.
 /// Z = undo last road, Esc = stop drawing.
+/// The mouse snaps to road ends and junctions, then to the side of a road, then to the grid. A road that ends on
+/// another, or crosses it, makes a junction there: both are cut at the meeting point (RoadGeometry), so cars and
+/// people can turn, and the round junction patch and the crossings are laid. Cuts are worked out from the roads
+/// themselves and never saved as such, so roads from older saves get their junctions when they are loaded.
 /// </summary>
 public class RoadTool : MonoBehaviour
 {
@@ -15,10 +19,11 @@ public class RoadTool : MonoBehaviour
     const float MinLength = 4f;
     const float CostPerMeter = 2f;
 
-    class Segment
+    class Segment : RoadGeometry.Road     // a, c, b (start, bend point, end) and the junction bookkeeping live there
     {
         public GameObject go;
-        public Vector3 a, c, b;
+        public Vector3[] path;          // its centre-line samples: the very array held in GameState.roadPaths
+        public int stroke;              // which drawing action laid it (Z takes back a whole road, however many pieces)
         public float cost;
         public Bridges.Span bridge;     // set when this segment is a bridge
         public int story;               // chronicle entry to take back on undo
@@ -32,6 +37,8 @@ public class RoadTool : MonoBehaviour
 
     /// <summary>Why the planned bridge can't be built (or a hint), for the tool panel.</summary>
     public static string BridgeStatus = "";
+    /// <summary>Why the road being drawn can't be built ("" when it can), for the tool panel.</summary>
+    public static string RoadStatus = "";
     bool bridgeOk;
 
     readonly List<Segment> segments = new List<Segment>();
@@ -75,8 +82,9 @@ public class RoadTool : MonoBehaviour
         {
             var s = segments[segments.Count - 1];
             segments.RemoveAt(segments.Count - 1);
-            Destroy(s.go);
+            Scrap(s);
         }
+        Heal();                 // the old highway, cut where the player's roads met it, is whole again
         RebuildNodes();
         Cancel();
         float m = money, t = totalMeters;
@@ -85,8 +93,10 @@ public class RoadTool : MonoBehaviour
         if (roads != null) foreach (var r in roads) { cobbleNext = r.cobbled; surfaceNext = r.surface; eraNext = r.era - 1; yearNext = r.year; Commit(r.a, r.c, r.b, r.bridge); }
         eraNext = -1; yearNext = 0;
         surfaceNext = 0;
+        // roads that end on or cross one another become junctions (saves from before junctions were cut get them here)
+        Join(null);
         loadingRoads = false;
-        RefreshCaps();
+        RebuildNodes();
         cobbleNext = null;
         money = m; totalMeters = t;
     }
@@ -162,10 +172,11 @@ public class RoadTool : MonoBehaviour
     {
         float before = money, metersBefore = totalMeters;
         money = 1e9f;
-        Commit(a, (a + b) * 0.5f, b, bridge);
+        bool built = Commit(a, (a + b) * 0.5f, b, bridge);
         money = before;
         totalMeters = metersBefore;
-        if (segments.Count > 0) segments[segments.Count - 1].cost = 0f;
+        // free, and not something Z can take back (a road cut at a junction is in several pieces)
+        if (built) foreach (var s in segments) if (s.stroke == strokeNow) { s.cost = 0f; s.stroke = 0; }
     }
 
     void Update()
@@ -183,8 +194,9 @@ public class RoadTool : MonoBehaviour
         }
         if (GameState.tool != Tool.Road && GameState.tool != Tool.Bridge)
         {
-            BridgeStatus = "";
+            BridgeStatus = ""; RoadStatus = "";
             if (state != 0) Cancel();
+            else if (previewRoot.activeSelf) previewRoot.SetActive(false);      // the start marker goes with the tool
             return;
         }
         bool overUI = GameState.PointerOverUI(mouse.position.ReadValue());
@@ -200,23 +212,100 @@ public class RoadTool : MonoBehaviour
 
         if (cursorValid && !overUI && mouse.leftButton.wasPressedThisFrame) Click();
 
-        UpdatePreview();
+        UpdatePreview(overUI);
         GameState.roadDrawing = state != 0;
     }
 
+    /// <summary>
+    /// Where a click at p lands: on a road end or junction within reach; else, with grid snap, on the grid; and if
+    /// that is on or beside a road, on that road's centre-line, so the new road joins it. Away from other roads, a
+    /// road leaving one that is not square to the grid is guided square to it, or straight on.
+    /// </summary>
     Vector3 Snap(Vector3 p)
     {
+        cursorOnRoad = true;
         float best = SnapRadius;
         Vector3 result = p;
+        bool found = false;
         foreach (var n in nodes)
         {
             float d = Vector3.Distance(n, p);
-            if (d < best) { best = d; result = n; }
+            if (d < best) { best = d; result = n; found = true; }
         }
+        if (found) return result;
         // no junction nearby: snap to the zoning grid so blocks line up
-        if (result == p && GameState.gridSnap)
-            result = new Vector3(Mathf.Round(p.x / 8f) * 8f, p.y, Mathf.Round(p.z / 8f) * 8f);
-        return result;
+        if (GameState.gridSnap)
+        {
+            Vector3 q = new Vector3(Mathf.Round(p.x / 8f) * 8f, p.y, Mathf.Round(p.z / 8f) * 8f);
+            if (OnRoad(q, SnapRadius, out Vector3 onGrid)) return onGrid;
+            if (OnRoad(p, PointRadius, out Vector3 pointed))
+            {
+                // pointing at a road's kerb, with the nearest grid point off the road: the nearest grid point that is
+                // on a road, so that junctions stay on the grid; failing that, the place pointed at
+                float gx = Mathf.Floor(p.x / 8f) * 8f, gz = Mathf.Floor(p.z / 8f) * 8f, nearest = 6.1f * 6.1f;
+                for (int i = 0; i < 4; i++)
+                {
+                    Vector3 corner = new Vector3(gx + (i & 1) * 8f, p.y, gz + (i >> 1) * 8f);
+                    float d = (corner.x - p.x) * (corner.x - p.x) + (corner.z - p.z) * (corner.z - p.z);
+                    if (d < nearest && OnRoad(corner, 0.02f, out Vector3 exact) && FlatDistance(exact, corner) < 0.01f) { nearest = d; pointed = exact; }
+                }
+                return pointed;
+            }
+            cursorOnRoad = false;
+            // leaving a road that runs at an angle: square to it, or straight on, rather than to the nearest grid point
+            if (state == 1 && GameState.tool == Tool.Road)
+                foreach (var dir in startDirs)
+                {
+                    if (Mathf.Abs(dir.x) > 0.996f || Mathf.Abs(dir.z) > 0.996f) continue;      // square to the grid already
+                    Vector3 g = RoadGeometry.Guide(start, dir, q, GuideDegrees);
+                    if ((g - q).sqrMagnitude > 1e-6f) return g;
+                }
+            return q;
+        }
+        if (OnRoad(p, SnapRadius, out Vector3 on)) return on;
+        cursorOnRoad = false;
+        return p;
+    }
+
+    const float PointRadius = 4.5f;     // the mouse is on a road's surface
+    const float GuideDegrees = 7f;
+    bool cursorOnRoad;
+    readonly List<Vector3> startDirs = new List<Vector3>();
+
+    /// <summary>The point of a road's centre-line nearest to p, if one is within radius (bridges cannot be joined
+    /// part-way along). Close to that road's own end, the end itself.</summary>
+    bool OnRoad(Vector3 p, float radius, out Vector3 on)
+    {
+        on = p;
+        float best = radius; bool found = false;
+        foreach (var s in segments)
+        {
+            if (s.bridge != null || s.gone) continue;
+            if (p.x < s.x0 - radius || p.x > s.x1 + radius || p.z < s.z0 - radius || p.z > s.z1 + radius) continue;
+            float t = RoadGeometry.Closest(s.a, s.c, s.b, p, out float d);
+            if (d >= best) continue;
+            best = d; found = true;
+            // already on the line (a grid point on a grid road): keep the round figure
+            Vector3 q = d < 0.02f ? p : RoadGeometry.Point(s.a, s.c, s.b, t);
+            if (FlatDistance(q, s.a) < RoadGeometry.MinPiece) q = s.a;
+            else if (FlatDistance(q, s.b) < RoadGeometry.MinPiece) q = s.b;
+            on = new Vector3(q.x, p.y, q.z);
+        }
+        return found;
+    }
+
+    static float FlatDistance(Vector3 a, Vector3 b) { float dx = a.x - b.x, dz = a.z - b.z; return Mathf.Sqrt(dx * dx + dz * dz); }
+
+    /// <summary>The directions of the roads the start point stands on (for the square / straight-on guide).</summary>
+    void NoteStart()
+    {
+        startDirs.Clear();
+        foreach (var s in segments)
+        {
+            if (s.gone || start.x < s.x0 - 0.6f || start.x > s.x1 + 0.6f || start.z < s.z0 - 0.6f || start.z > s.z1 + 0.6f) continue;
+            float t = RoadGeometry.Closest(s.a, s.c, s.b, start, out float d);
+            if (d <= 0.6f) startDirs.Add(RoadGeometry.Tangent(s.a, s.c, s.b, t));
+        }
     }
 
     void Click()
@@ -225,7 +314,7 @@ public class RoadTool : MonoBehaviour
         if (GameState.tool == Tool.Bridge)
         {
             // bridges are straight: first click one bank, second click the other
-            if (state == 0) { start = cursor; state = 1; return; }
+            if (state == 0) { start = cursor; state = 1; startDirs.Clear(); return; }
             if (!bridgeOk) { Say(BridgeStatus); return; }
             Vector3 end = cursor;
             if (Commit(start, (start + end) * 0.5f, end, true))
@@ -241,6 +330,7 @@ public class RoadTool : MonoBehaviour
         {
             start = cursor;
             state = 1;
+            NoteStart();
         }
         else if (state == 1)
         {
@@ -252,16 +342,19 @@ public class RoadTool : MonoBehaviour
             }
             else
             {
-                Commit(start, (start + cursor) * 0.5f, cursor);
+                // the next road carries on from here only if this one was built (it used to carry on regardless)
+                if (!Commit(start, (start + cursor) * 0.5f, cursor)) return;
                 start = cursor;
+                NoteStart();
             }
         }
         else // state 2
         {
             if (Vector3.Distance(bend, cursor) < MinLength) return;
-            Commit(start, bend, cursor);
+            if (!Commit(start, bend, cursor)) return;
             start = cursor;
             state = 1;
+            NoteStart();
         }
     }
 
@@ -369,6 +462,13 @@ public class RoadTool : MonoBehaviour
 
     void SetSurface(Segment s, int surface)
     {
+        Surface(s, surface);
+        RefreshCaps();
+    }
+
+    /// <summary>Gives a road its surface (dirt, cobbles or tarmac) and the pavements that go with it.</summary>
+    void Surface(Segment s, int surface)
+    {
         s.surface = surface; s.cobbled = surface == 2;
         foreach (var r in s.go.GetComponentsInChildren<MeshRenderer>())
         {
@@ -376,7 +476,6 @@ public class RoadTool : MonoBehaviour
             else if (r.name.StartsWith("Junction")) r.sharedMaterial = surface == 3 ? plainMat : surface == 1 ? Mud() : SurfaceMat(surface);
         }
         ShowPavements(s, Eras.On ? Eras.Current : Eras.Modern);
-        RefreshCaps();
     }
 
     /// <summary>
@@ -426,6 +525,9 @@ public class RoadTool : MonoBehaviour
         return m;
     }
 
+    int strokeNow;
+    readonly List<Segment> joinList = new List<Segment>();
+
     bool Commit(Vector3 a, Vector3 c, Vector3 b, bool bridge = false)
     {
         bool cobbled = cobbleNext ?? (Eras.On && Eras.Current < Eras.Twentieth);
@@ -433,12 +535,9 @@ public class RoadTool : MonoBehaviour
         int surface = surfaceNext != 0 ? surfaceNext : cobbleNext != null ? 0 : !Eras.On ? 3 : Eras.Current < Eras.Victorian ? 1 : Eras.Current < Eras.Twentieth ? 2 : 3;
         if (bridge && surface == 1) surface = 2;            // a bridge deck is paved, never a dirt track (nor tarmac before its time)
         if (surface == 1 || surface == 2) cobbled = surface == 2;
-        if (cobbled && cobbleMat == null)
-        {
-            cobbleMat = Setts();
-        }
         var pts = Sample(a, c, b);
         if (cobbleNext == null && !loadingRoads && !Land.AllOn(pts)) { Say("The road would leave your land (Land: buy more)"); return false; }
+        if (!loadingRoads && !bridge) { string why = InTheWay(pts); if (why != null) { Say(why); return false; } }
         float length = Length(pts);
         float cost = length * (bridge ? Bridges.CostPerMeter : CostPerMeter);
         if (cost > money) { Say("Not enough money"); return false; }
@@ -449,8 +548,38 @@ public class RoadTool : MonoBehaviour
         Bridges.Span span = null;
         if (bridge) { span = Bridges.Make(a, b); Bridges.Register(span); }
 
-        var go = new GameObject(bridge ? "Bridge" : "Road");
         int era = eraNext >= 0 ? eraNext : Eras.On ? Eras.Current : Eras.Modern;
+        var seg = Lay(a, c, b, pts, span, cobbled, surface, era, loadingRoads ? yearNext : Eras.On ? BuildingRecord.Now : 0);
+        seg.cost = cost;
+        if (!loadingRoads) seg.stroke = ++strokeNow;
+        segments.Add(seg);
+        GameState.roadPts.AddRange(seg.path);
+        GameState.roadPaths.Add(seg.path);
+        GameState.RoadsChanged();
+        if (TreeSystem.Instance != null) TreeSystem.Instance.ClearAlong(pts, RoadWidth * 0.5f + SidewalkWidth + 2f);
+        AddNode(a);
+        AddNode(b);
+        if (loadingRoads) return true;              // a save's roads are joined up together, once they are all laid
+        // zoned squares the road now runs over go back to open ground (buildings would have stopped it above)
+        if (!bridge && ZoneSystem.Instance != null) ZoneSystem.Instance.ClearForRoad(pts);
+        // where it ends on another road, or crosses one, both are cut there: a junction
+        joinList.Clear(); joinList.Add(seg);
+        if (Join(joinList) > 0) RebuildNodes(); else RefreshCaps();
+        return true;
+    }
+
+    /// <summary>
+    /// Builds a road's surface, pavements and end patches, and its record. Nothing else changes: the caller puts it
+    /// in the list of roads. pts are its centre-line samples (worked out here if null).
+    /// </summary>
+    Segment Lay(Vector3 a, Vector3 c, Vector3 b, List<Vector3> pts, Bridges.Span span, bool cobbled, int surface, int era, int year)
+    {
+        if (pts == null) pts = Sample(a, c, b);
+        if (cobbled && cobbleMat == null)
+        {
+            cobbleMat = Setts();
+        }
+        var go = new GameObject(span != null ? "Bridge" : "Road");
         if (span != null) Bridges.BuildStructure(go, span, era);
         go.transform.SetParent(transform, false);
         // asphalt with lane markings
@@ -463,23 +592,150 @@ public class RoadTool : MonoBehaviour
         Part(go, "JunctionA", RoadMesh.Disc(a, RoadWidth * 0.5f + 0.3f, 0.32f), cobbled ? cobbleMat : plainMat);
         Part(go, "JunctionB", RoadMesh.Disc(b, RoadWidth * 0.5f + 0.3f, 0.32f), cobbled ? cobbleMat : plainMat);
 
-        var seg = new Segment { go = go, a = a, c = c, b = b, cost = cost, bridge = span, cobbled = cobbled, surface = surface, era = era, year = loadingRoads ? yearNext : Eras.On ? BuildingRecord.Now : 0 };
-        segments.Add(seg);
-        if (surface == 1 && span == null) SetSurface(seg, 1);
+        var seg = new Segment { go = go, a = a, c = c, b = b, bridge = span, isFixed = span != null, cobbled = cobbled, surface = surface, era = era, year = year, path = pts.ToArray() };
+        seg.Bound();
+        if (surface == 1 && span == null) Surface(seg, 1);
         ShowPavements(seg, Eras.On ? Eras.Current : Eras.Modern);
-        if (!loadingRoads) RefreshCaps();
-        GameState.roadPts.AddRange(pts);
-        GameState.roadPaths.Add(pts.ToArray());
-        if (TreeSystem.Instance != null) TreeSystem.Instance.ClearAlong(pts, RoadWidth * 0.5f + SidewalkWidth + 2f);
-        AddNode(a);
-        AddNode(b);
-        return true;
+        return seg;
     }
+
+    /// <summary>Takes a road out of the scene, with the meshes made for it (a bridge's stonework is shared art and stays loaded).</summary>
+    void Scrap(Segment s)
+    {
+        s.gone = true;
+        if (s.go == null) return;
+        foreach (Transform ch in s.go.transform)
+        {
+            if (ch.name != "Asphalt" && !ch.name.StartsWith("Sidewalk") && !ch.name.StartsWith("Junction")) continue;
+            var mf = ch.GetComponent<MeshFilter>();
+            if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh);
+        }
+        Destroy(s.go);
+        firstUse.Remove(s);
+    }
+
+    /// <summary>
+    /// Why a road along these samples can't be built (null if it can): a building or a public building stands in its
+    /// way, or it would lie along a road that is already there.
+    /// </summary>
+    string InTheWay(List<Vector3> pts)
+    {
+        if (ZoneSystem.Instance != null && ZoneSystem.Instance.BuildingInWay(pts)) return "A building is in the way: bulldoze it first";
+        if (ServiceSystem.InWay(pts)) return "A public building is in the way";
+        // most of it lying on a road already there: a second road on top of the first
+        int inner = 0, onRoad = 0;
+        for (int i = 2; i < pts.Count - 2; i++)
+        {
+            inner++;
+            if (GameState.DistToRoad(pts[i]) < 1.5f) onRoad++;
+        }
+        if (inner >= 3 && onRoad * 10 >= inner * 6) return "There is already a road here";
+        return null;
+    }
+
+    // ------------------------------------------------------------------------------------------------ junctions
+
+    readonly List<Vector3> pieceBuf = new List<Vector3>();
+    readonly List<float> pieceTs = new List<float>();
+    readonly List<RoadGeometry.Road> joinTodo = new List<RoadGeometry.Road>();
+
+    /// <summary>
+    /// Makes junctions where the given roads (null = all of them) end on or cross any other: see RoadGeometry.
+    /// Returns the number of cuts made; if there were any, the caller rebuilds the road lists (RebuildNodes).
+    /// </summary>
+    int Join(List<Segment> fresh)
+    {
+        joinTodo.Clear();
+        foreach (var s in fresh ?? segments) joinTodo.Add(s);
+        holdCaps++;
+        int made = 0;
+        try { made = RoadGeometry.Resolve(segments, joinTodo, CutUp); }
+        finally { holdCaps--; joinTodo.Clear(); }
+        return made;
+    }
+
+    /// <summary>Replaces a road by its pieces (same place in the list, same surface, age and price between them).</summary>
+    int CutUp(RoadGeometry.Road road, List<RoadGeometry.Cut> cuts, List<RoadGeometry.Road> pieces)
+    {
+        var s = road as Segment;
+        if (s == null || s.bridge != null) return 1;
+        int n = RoadGeometry.Pieces(s.a, s.c, s.b, cuts, pieceBuf, pieceTs);
+        if (n < 2) return 1;
+        int at = segments.IndexOf(s);
+        if (at < 0) return 1;
+        segments.RemoveAt(at);
+        for (int k = 0; k < n; k++)
+        {
+            var piece = Lay(pieceBuf[k * 3], pieceBuf[k * 3 + 1], pieceBuf[k * 3 + 2], null, null, s.cobbled, s.surface, s.era, s.year);
+            RoadGeometry.Inherit(s, piece, pieceTs[k], pieceTs[k + 1]);
+            piece.cost = s.cost * (pieceTs[k + 1] - pieceTs[k]);
+            piece.stroke = s.stroke;
+            if (k == 0) piece.story = s.story;
+            if (s.go != null && !s.go.activeSelf) piece.go.SetActive(false);
+            segments.Insert(at + k, piece);
+            pieces.Add(piece);
+        }
+        if (at < protectedCount) protectedCount += n - 1;
+        if (at < highwayCount) highwayCount += n - 1;
+        Scrap(s);
+        return n;
+    }
+
+    /// <summary>
+    /// Pieces of one road with nothing meeting between them any more (the road that made the junction was undone or
+    /// bulldozed) become one road again. True if anything was rejoined; the caller rebuilds the road lists.
+    /// </summary>
+    bool Heal()
+    {
+        bool any = false;
+        for (int i = 0; i + 1 < segments.Count; i++)
+        {
+            Segment x = segments[i], y = segments[i + 1];
+            if (!RoadGeometry.Follows(x, y)) continue;
+            if (x.surface != y.surface || x.cobbled != y.cobbled || x.year != y.year || x.era != y.era || x.stroke != y.stroke) continue;
+            if ((i < protectedCount) != (i + 1 < protectedCount) || (i < highwayCount) != (i + 1 < highwayCount)) continue;
+            if (EndsAt(x.b) != 2) continue;                 // another road still meets them here
+            RoadGeometry.Rejoin(x, y, out Vector3 a, out Vector3 c, out Vector3 b, out bool whole);
+            var m = Lay(a, c, b, null, null, x.cobbled, x.surface, x.era, x.year);
+            m.cost = x.cost + y.cost; m.stroke = x.stroke; m.story = x.story != 0 ? x.story : y.story;
+            if (!whole) { m.origin = x.origin; m.oa = x.oa; m.oc = x.oc; m.ob = x.ob; m.t0 = x.t0; m.t1 = y.t1; }
+            if (x.go != null && !x.go.activeSelf) m.go.SetActive(false);
+            segments[i] = m;
+            segments.RemoveAt(i + 1);
+            if (i < protectedCount) protectedCount--;
+            if (i < highwayCount) highwayCount--;
+            Scrap(x); Scrap(y);
+            any = true;
+            i--;                                            // the rejoined road may carry on into the next piece too
+        }
+        return any;
+    }
+
+    /// <summary>How many road ends stand at p.</summary>
+    int EndsAt(Vector3 p)
+    {
+        int n = 0;
+        foreach (var s in segments)
+        {
+            if (FlatDistance(s.a, p) < 0.05f) n++;
+            if (FlatDistance(s.b, p) < 0.05f) n++;
+        }
+        return n;
+    }
+
+    // nodes sorted into one-metre squares, so adding one does not mean looking at all the others
+    readonly Dictionary<Vector2Int, List<Vector3>> nodeGrid = new Dictionary<Vector2Int, List<Vector3>>();
 
     void AddNode(Vector3 p)
     {
-        foreach (var n in nodes) if (Vector3.Distance(n, p) < 0.5f) return;
+        var key = new Vector2Int(Mathf.FloorToInt(p.x), Mathf.FloorToInt(p.z));
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dz = -1; dz <= 1; dz++)
+                if (nodeGrid.TryGetValue(new Vector2Int(key.x + dx, key.y + dz), out var near))
+                    foreach (var n in near) if (Vector3.Distance(n, p) < 0.5f) return;
         nodes.Add(p);
+        if (!nodeGrid.TryGetValue(key, out var l)) nodeGrid[key] = l = new List<Vector3>();
+        l.Add(p);
     }
 
     /// <summary>Removes the player's road or bridge nearest to a point (within the road's width). Half the cost back.</summary>
@@ -488,8 +744,9 @@ public class RoadTool : MonoBehaviour
         int best = -1; float bd = 6f * 6f;
         for (int i = protectedCount; i < segments.Count; i++)
         {
-            var pts = Sample(segments[i].a, segments[i].c, segments[i].b);
-            foreach (var q in pts)
+            var sg = segments[i];
+            if (p.x < sg.x0 - 6f || p.x > sg.x1 + 6f || p.z < sg.z0 - 6f || p.z > sg.z1 + 6f) continue;
+            foreach (var q in sg.path)
             {
                 float dx = q.x - p.x, dz = q.z - p.z, d = dx * dx + dz * dz;
                 if (d < bd) { bd = d; best = i; }
@@ -501,22 +758,33 @@ public class RoadTool : MonoBehaviour
         money += s.cost * 0.5f;
         totalMeters -= s.cost / (s.bridge != null ? Bridges.CostPerMeter : CostPerMeter);
         Fx.AddDust((s.a + s.b) * 0.5f + Vector3.up * Terra.RoadHeight((s.a.x + s.b.x) * 0.5f, (s.a.z + s.b.z) * 0.5f), 4f, 1.2f);
-        Destroy(s.go);
+        Scrap(s);
+        Heal();                 // a road this one met part-way along is one road again
         RebuildNodes();
         Cancel();
         Say((s.bridge != null ? "Bridge" : "Road") + " removed (half the cost refunded)");
         return true;
     }
 
+    /// <summary>Takes back the last road drawn, with a full refund: all of it, if junctions have cut it into pieces,
+    /// and the roads it met are made whole again.</summary>
     void Undo()
     {
         if (segments.Count <= protectedCount) return;
-        var s = segments[segments.Count - 1];
-        segments.RemoveAt(segments.Count - 1);
-        money += s.cost;
-        totalMeters -= s.cost / (s.bridge != null ? Bridges.CostPerMeter : CostPerMeter);
-        Chronicle.Remove(s.story);
-        Destroy(s.go);
+        var last = segments[segments.Count - 1];
+        for (int i = segments.Count - 1; i >= protectedCount; i--)
+        {
+            var s = segments[i];
+            // the same drawing action; or, for a road from a save, the other pieces of the same road
+            bool same = s == last || (last.stroke != 0 ? s.stroke == last.stroke : last.origin != 0 && s.stroke == 0 && s.origin == last.origin);
+            if (!same) break;
+            segments.RemoveAt(i);
+            money += s.cost;
+            totalMeters -= s.cost / (s.bridge != null ? Bridges.CostPerMeter : CostPerMeter);
+            Chronicle.Remove(s.story);
+            Scrap(s);
+        }
+        Heal();
         RebuildNodes();
         Cancel();
     }
@@ -535,7 +803,7 @@ public class RoadTool : MonoBehaviour
         if (firstUse.TryGetValue(s, out int y)) return y;
         y = s.year > 0 ? s.year : int.MaxValue;
         if (ZoneSystem.Instance != null)
-            foreach (var p in Sample(s.a, s.c, s.b)) y = Mathf.Min(y, ZoneSystem.Instance.EarliestNear(p, 12f));
+            foreach (var p in s.path) y = Mathf.Min(y, ZoneSystem.Instance.EarliestNear(p, 12f));
         if (y == int.MaxValue) y = 0;                 // nothing known: always shown
         firstUse[s] = y;
         return y;
@@ -551,7 +819,7 @@ public class RoadTool : MonoBehaviour
             var s = segments[i];
             bool show = y <= 0 || i < highwayCount || FirstUse(s) <= y;   // the old highway through the valley was always there
             if (s.go != null && s.go.activeSelf != show) s.go.SetActive(show);
-            if (!show && i < GameState.roadPaths.Count) HiddenPaths.Add(GameState.roadPaths[i]);
+            if (!show && s.path != null) HiddenPaths.Add(s.path);
         }
         HiddenVersion++;
     }
@@ -564,8 +832,11 @@ public class RoadTool : MonoBehaviour
     /// Where roads meet at an angle (a bend, a T or a crossroads), a round patch of the road's own surface is laid
     /// over the meeting point, so pavements end at the corner instead of running across the other road.
     /// </summary>
+    int holdCaps;       // while roads are being cut up, the caps wait: they are laid once at the end
+
     public void RefreshCaps()
     {
+        if (holdCaps > 0) return;
         if (capRoot == null) { capRoot = new GameObject("JunctionCaps").transform; capRoot.SetParent(transform, false); }
         foreach (Transform ch in capRoot) { var mf = ch.GetComponent<MeshFilter>(); if (mf != null) Destroy(mf.sharedMesh); Destroy(ch.gameObject); }
         if (loadingRoads) return;
@@ -640,9 +911,15 @@ public class RoadTool : MonoBehaviour
             if (r.name.StartsWith("Sidewalk")) { r.enabled = on; if (mat != null) r.sharedMaterial = mat; }
     }
 
+    /// <summary>
+    /// Works the shared road lists out again from the roads (after one is removed, or roads are cut at junctions).
+    /// A road that has not changed keeps its very list of samples: lamps, hedges, people and trips that hold on to
+    /// it stay where they are, and only what stood on a road that has gone is cleared away.
+    /// </summary>
     void RebuildNodes()
     {
         nodes.Clear();
+        nodeGrid.Clear();
         Bridges.Clear();
         foreach (var s in segments) if (s.bridge != null) Bridges.Register(s.bridge);
         GameState.roadPts.Clear();
@@ -650,35 +927,51 @@ public class RoadTool : MonoBehaviour
         foreach (var s in segments)
         {
             AddNode(s.a); AddNode(s.b);
-            var sp = Sample(s.a, s.c, s.b);
-            GameState.roadPts.AddRange(sp);
-            GameState.roadPaths.Add(sp.ToArray());
+            if (s.path == null) s.path = Sample(s.a, s.c, s.b).ToArray();
+            GameState.roadPts.AddRange(s.path);
+            GameState.roadPaths.Add(s.path);
         }
+        GameState.RoadsChanged();
         RefreshCaps();
     }
 
-    void UpdatePreview()
+    static readonly Color PreviewOk = new Color(0.3f, 0.8f, 0.4f), PreviewBad = new Color(0.9f, 0.25f, 0.2f), PreviewJoin = new Color(0.35f, 0.75f, 0.95f);
+
+    /// <summary>Shows a new preview mesh, and frees the one before it (a new one is made every frame).</summary>
+    void ShowPreview(Mesh m, Color colour)
+    {
+        var old = previewRoad.sharedMesh;
+        previewRoad.sharedMesh = m;
+        if (old != null && old != m) Destroy(old);
+        if (previewMat.HasProperty("_BaseColor")) previewMat.SetColor("_BaseColor", colour);
+        previewRoot.SetActive(true);
+    }
+
+    void UpdatePreview(bool overUI)
     {
         if (GameState.tool == Tool.Bridge)
         {
+            RoadStatus = "";
             if (state == 0 || !cursorValid || Vector3.Distance(start, cursor) < 0.5f)
             {
                 BridgeStatus = state == 0 ? "" : BridgeStatus;
-                previewRoot.SetActive(false);
+                // before the first click: a marker where the bridge would start (blue when it joins a road there)
+                if (state == 0 && cursorValid && !overUI) ShowPreview(RoadMesh.Disc(cursor, RoadWidth * 0.5f + 0.3f, 0.56f), cursorOnRoad ? PreviewJoin : PreviewOk);
+                else previewRoot.SetActive(false);
                 return;
             }
             string why = Bridges.Check(start, cursor, money, out string note);
             bridgeOk = why == null;
             BridgeStatus = why ?? note ?? "";
-            previewMat.SetColor("_BaseColor", bridgeOk ? new Color(0.3f, 0.8f, 0.4f) : new Color(0.9f, 0.25f, 0.2f));
-            previewRoad.sharedMesh = Bridges.PreviewMesh(Bridges.Make(start, cursor));
-            previewRoot.SetActive(true);
+            ShowPreview(Bridges.PreviewMesh(Bridges.Make(start, cursor)), bridgeOk ? PreviewOk : PreviewBad);
             return;
         }
-        if (previewMat.HasProperty("_BaseColor")) previewMat.SetColor("_BaseColor", new Color(0.3f, 0.8f, 0.4f));
         if (state == 0 || !cursorValid || Vector3.Distance(start, cursor) < 0.5f)
         {
-            previewRoot.SetActive(false);
+            RoadStatus = "";
+            // before the first click: a marker where the road would start (blue when it joins a road there)
+            if (state == 0 && cursorValid && !overUI) ShowPreview(RoadMesh.Disc(cursor, RoadWidth * 0.5f + 0.3f, 0.56f), cursorOnRoad ? PreviewJoin : PreviewOk);
+            else previewRoot.SetActive(false);
             return;
         }
         Vector3 a = start, c, b = cursor;
@@ -686,8 +979,17 @@ public class RoadTool : MonoBehaviour
         else c = (a + b) * 0.5f;
         if (state == 1 && curveMode) c = (a + b) * 0.5f; // straight guide until the bend is placed
 
-        previewRoad.sharedMesh = RoadMesh.Ribbon(Sample(a, c, b), RoadWidth, 0.45f);
-        previewRoot.SetActive(true);
+        // red, with the reason in the tool panel, when a click here would not build it
+        var pts = Sample(a, c, b);
+        string problem = null;
+        if (state == 2 || !curveMode)
+        {
+            if (!Land.AllOn(pts)) problem = "The road would leave your land";
+            else problem = InTheWay(pts);
+            if (problem == null && Length(pts) * CostPerMeter > money) problem = "Not enough money (" + Money.Format(Length(pts) * CostPerMeter) + ")";
+        }
+        RoadStatus = problem ?? "";
+        ShowPreview(RoadMesh.Ribbon(pts, RoadWidth, 0.45f), problem == null ? PreviewOk : PreviewBad);
     }
 
     // ---- curve helpers ----

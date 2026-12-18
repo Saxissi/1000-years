@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
@@ -312,6 +313,32 @@ public class ServiceSystem : MonoBehaviour
         return q;
     }
 
+    /// <summary>How far from a road's centre-line a building of this kind has to stand.</summary>
+    static float RoadGap(Tool kind)
+    {
+        return kind == Tool.BusStop ? 6f : kind == Tool.Castle || kind == Tool.Station ? 20f : kind == Tool.Sports || kind == Tool.Cathedral ? 16f : kind == Tool.MarketHall ? 13f : kind == Tool.TownHall || kind == Tool.HighSchool || kind == Tool.Manor ? 14f : MinRoad;
+    }
+
+    /// <summary>
+    /// Would a new road along these samples run into a public building? It may pass closer than the building could
+    /// have been put up beside a road (that is only untidy), but not within four metres of that: then its carriageway
+    /// would be on the building. Bus stops stand on the pavement and never block a road.
+    /// </summary>
+    public static bool InWay(List<Vector3> pts)
+    {
+        foreach (var s in GameState.services)
+        {
+            if (s.kind == Tool.BusStop) continue;
+            float r = RoadGap(s.kind) - 4f, rr = r * r;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                float dx = pts[i].x - s.pos.x, dz = pts[i].z - s.pos.z;
+                if (dx * dx + dz * dz < rr) return true;
+            }
+        }
+        return false;
+    }
+
     static bool CanPlace(Vector3 p, out string why, Tool kind = Tool.None)
     {
         why = "";
@@ -322,7 +349,7 @@ public class ServiceSystem : MonoBehaviour
         if (site != null) { why = site; return false; }
         float d = GameState.DistToRoad(p);
         bool stop = kind == Tool.BusStop;
-        float min = stop ? 6f : kind == Tool.Castle || kind == Tool.Station ? 20f : kind == Tool.Sports || kind == Tool.Cathedral ? 16f : kind == Tool.MarketHall ? 13f : kind == Tool.TownHall || kind == Tool.HighSchool || kind == Tool.Manor ? 14f : MinRoad;
+        float min = RoadGap(kind);
         if (d < min) { why = "Too close to the road"; return false; }
         if (d > (stop ? 12f : MaxRoad)) { why = "Needs to be near a road"; return false; }
         if (kind == Tool.WaterPump && Terra.RiverDist(p.x, p.z) > 80f) { why = "A pumping station must be near the river"; return false; }

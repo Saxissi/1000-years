@@ -15,6 +15,11 @@ public static class GameState
     public static float roadMeters;
     public static List<Vector3> roadPts = new List<Vector3>();
     public static List<Vector3[]> roadPaths = new List<Vector3[]>();   // one polyline per road segment (for traffic)
+    /// <summary>Goes up every time the roads change. Anything that keeps something worked out from the roads can
+    /// compare this with the number it saw last (the road lookups below do).</summary>
+    public static int roadVersion;
+    /// <summary>Call after changing roadPts or roadPaths (only the road tool does).</summary>
+    public static void RoadsChanged() { unchecked { roadVersion++; } }
 
     public static int population, jobs, day = 1;
     public static float netPerDay;
@@ -157,6 +162,7 @@ public static class GameState
         roadMeters = 0f;
         roadPts.Clear();
         roadPaths.Clear();
+        RoadsChanged();
         services.Clear();
         powerPct = waterPct = sewagePct = rubbishPct = 100f;
         servicePct = 0f; approval = 75f; speed = 1;
@@ -183,30 +189,19 @@ public static class GameState
         return GameUI.Blocks(p);
     }
 
-    /// <summary>Closest road centre-line sample to a point (or the point itself if there are no roads).</summary>
+    /// <summary>Closest road centre-line sample to a point (or the point itself if there are no roads).
+    /// Looked up through a grid of the samples (RoadIndex): the same answer as trying every sample, far quicker.</summary>
     public static Vector3 NearestRoadPoint(Vector3 p)
     {
-        float best = float.MaxValue;
-        Vector3 result = p;
-        for (int i = 0; i < roadPts.Count; i++)
-        {
-            float dx = roadPts[i].x - p.x, dz = roadPts[i].z - p.z;
-            float d = dx * dx + dz * dz;
-            if (d < best) { best = d; result = roadPts[i]; }
-        }
-        return result;
+        int i = RoadIndex.Nearest(roadPts, roadVersion, p, out _);
+        return i < 0 ? p : roadPts[i];
     }
 
-    /// <summary>Distance (on the ground plane) from a point to the nearest road centre-line sample.</summary>
+    /// <summary>Distance (on the ground plane) from a point to the nearest road centre-line sample
+    /// (a huge number if there are no roads).</summary>
     public static float DistToRoad(Vector3 p)
     {
-        float best = float.MaxValue;
-        for (int i = 0; i < roadPts.Count; i++)
-        {
-            float dx = roadPts[i].x - p.x, dz = roadPts[i].z - p.z;
-            float d = dx * dx + dz * dz;
-            if (d < best) best = d;
-        }
+        RoadIndex.Nearest(roadPts, roadVersion, p, out float best);
         return Mathf.Sqrt(best);
     }
 }

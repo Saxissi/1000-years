@@ -16,7 +16,7 @@ public class Roadside : MonoBehaviour
     readonly Dictionary<Vector3[], GameObject> hedges = new Dictionary<Vector3[], GameObject>();
     readonly Queue<Vector3[]> todo = new Queue<Vector3[]>();
     static Material hedgeMat, hedgeDark;
-    int style = -1, hiddenSeen = -1;
+    int style = -1, hiddenSeen = -1, roadsSeen = -1;
     float timer;
 
     /// <summary>0 no hedges, 1 some (Tudor enclosure), 2 nearly everywhere (Georgian enclosure and after).</summary>
@@ -39,10 +39,15 @@ public class Roadside : MonoBehaviour
             style = st;
             Clear();
         }
-        // roads that were removed lose their hedges
-        var gone = new List<Vector3[]>();
-        foreach (var kv in hedges) if (!paths.Contains(kv.Key)) gone.Add(kv.Key);
-        foreach (var g in gone) { Kill(hedges[g]); hedges.Remove(g); }
+        // roads that were removed lose their hedges (looked at only when the roads have changed)
+        if (roadsSeen != GameState.roadVersion)
+        {
+            roadsSeen = GameState.roadVersion;
+            var live = new HashSet<Vector3[]>(paths);
+            var gone = new List<Vector3[]>();
+            foreach (var kv in hedges) if (!live.Contains(kv.Key)) gone.Add(kv.Key);
+            foreach (var g in gone) { Kill(hedges[g]); hedges.Remove(g); }
+        }
         if (hiddenSeen != RoadTool.HiddenVersion)
         {
             hiddenSeen = RoadTool.HiddenVersion;
